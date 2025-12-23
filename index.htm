@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>画像スクエアトリミングツール（ブラウザ版）</title>
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #f5f5f5;
+    }
+    .app {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .top-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      background: #ffffff;
+      border-bottom: 1px solid #ddd;
+      flex: 0 0 auto;
+    }
+    .top-bar label { font-size: 14px; }
+    .top-bar input[type="number"] { width: 90px; padding: 4px; }
+    .top-bar button { padding: 6px 10px; font-size: 14px; cursor: pointer; }
+
+    .info-bar {
+      padding: 4px 10px;
+      font-size: 13px;
+      background: #fafafa;
+      border-bottom: 1px solid #e0e0e0;
+      flex: 0 0 auto;
+    }
+    .hint { opacity: 0.9; }
+
+    #canvasWrapper {
+      flex: 1 1 auto;
+      min-height: 0;
+      box-sizing: border-box;
+      padding: 10px;
+    }
+    #imageCanvas {
+      width: 100%;
+      height: 100%;
+      background: #777;
+      display: block;
+      touch-action: none; /* スクロールよりドラッグ優先 */
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="top-bar">
+      <input type="file" id="fileInput" accept="image/*">
+      <label for="sizeInput">保存サイズ(px):</label>
+      <input type="number" id="sizeInput" value="512" min="1" step="1">
+      <button id="centerBtn">元画像基準</button>
+      <button id="saveBtn">選択部分を保存</button>
+    </div>
+
+    <div class="info-bar">
+      <span id="fileName">画像が未選択です</span>
+      <span class="hint"> &nbsp;|&nbsp; 画像をキャンバスにドラッグ＆ドロップして読み込めます</span>
+    </div>
+
+    <div id="canvasWrapper">
+      <canvas id="imageCanvas"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const sizeInput = document.getElementById('sizeInput');
+    const centerBtn = document.getElementById('centerBtn');
+    const saveBtn = document.getElementById('saveBtn');
+    const fileNameLabel = document.getElementById('fileName');
+
+    const canvas = document.getElementById('imageCanvas');
+    const ctx = canvas.getContext('2d');
+
+    let originalImage = null;
+    let originalWidth = 0;
+    let originalHeight = 0;
+
+    let displayWidth = 0;
+    let displayHeight = 0;
+    let scale = 1.0;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    // 選択範囲（元画像座標系）
+    let selection = null; // {x, y, size}
+
+    // ドラッグ状態
+    let dragMode = null;            // null / "draw" / "move"
+    let dragStartOriginal = null;   // {x, y} in original coords
+    let dragStartSelection = null;  // selection のコピー
+
+    // ハンドル（右上の●）: 見た目と当たり判定を分離
+    const handleRadius = 8;        // 見た目の半径
+    const handleHitRadius = 16;    // タッチ判定の半径（大きめ）
+    const handleOffset = 10;       // 枠線から離す距離（表示座標）
+
+    // 保存ファイル名
+    let baseFileName = "image";
+    const saveCounters = {}; // { "base_512px": n }
+
+    // ---------------- レイアウト ----------------
+
+    function resizeCanvas() {
+      const wrapper = document.getElementById('canvasWrapper');
+      const rect = wrapper.getBoundingClientRect();
+
+      // Androidで一瞬 0 になることがあるのでガード
+      if (rect.width < 2 || rect.height < 2) {
+        requestAnimationFrame(resizeCanvas);
+        return;
+      }
+
+      canvas.width = Math.floor(rect.width);
+      canvas.height = Math.floor(rect.height);
+
+      updateImageLayout();
+      draw();
+    }
+    window.addEventListener('resize', resizeCanvas);
+
+    function updateImageLayout() {
+      if (!originalImage) return;
+
+      const cw = canvas.width;
+      const ch = canvas.height;
+      if (cw <= 0 || ch <= 0) return;
+
+      scale = Math.min(cw / originalWidth, ch / originalHeight, 1.0);
+      displayWidth = originalWidth * scale;
+      displayHeight = originalHeight * scale;
+
+      offsetX = (cw - displayWidth) / 2;
+      offsetY = (ch - displayHeight) / 2;
+    }
+
+    function clearCanvas() {
+      ctx.fillStyle = '#777';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    function draw() {
+      clearCanvas();
+      if (!originalImage) return;
+
+      // 画像描画（全体）
+      ctx.drawImage(
+        originalImage,
+        0, 0, originalWidth, originalHeight,
+        offsetX, offsetY, displayWidth, displayHeight
+      );
+
+      // 選択範囲（外側暗く、内側は画像表示）
+      if (selection && selection.size > 0) {
+        const dispLeft = offsetX + selection.x * scale;
+        const dispTop  = offsetY + selection.y * scale;
+        const dispSize = selection.size * scale;
+
+        // マスク
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+        ctx.fillRect(offsetX, offsetY, displayWidth, displayHeight);
+
+        // 選択範囲を透明化
+        ctx.clearRect(dispLeft, dispTop, dispSize, dispSize);
+
+        // 選択範囲の画像を再描画
+        ctx.drawImage(
+          originalImage,
+          selection.x, selection.y, selection.size, selection.size,
+          dispLeft, dispTop, dispSize, dispSize
+        );
+        ctx.restore();
+
+        // 枠線
+        ctx.strokeStyle = 'red';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(dispLeft, dispTop, dispSize, dispSize);
+
+        // ハンドル（右上：枠から少し外側へ）
+        const cx = (dispLeft + dispSize) + handleOffset;
+        const cy = (dispTop) - handleOffset;
+
+        ctx.fillStyle = 'red';
+        ctx.beginPath();
+        ctx.arc(cx, cy, handleRadius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ---------------- 座標変換 ----------------
+
+    function getCanvasRelativePos(event) {
+      const rect = canvas.getBoundingClientRect();
+      let clientX, clientY;
+      if (event.touches && event.touches.length > 0) {
+        clientX = event.touches[0].clientX;
+        clientY = event.touches[0].clientY;
+      } else {
+        clientX = event.clientX;
+        clientY = event.clientY;
+      }
+      return { x: clientX - rect.left, y: clientY - rect.top };
+    }
+
+    function toOriginalCoords(event) {
+      if (!originalImage) return null;
+      const { x, y } = getCanvasRelativePos(event);
+      const imgX = x - offsetX;
+      const imgY = y - offsetY;
+      if (imgX < 0 || imgY < 0 || imgX > displayWidth || imgY > displayHeight) return null;
+      return { x: imgX / scale, y: imgY / scale };
+    }
+
+    function isInsideSelectionDisplay(event) {
+      if (!selection || selection.size <= 0) return false;
+
+      const { x, y } = getCanvasRelativePos(event);
+      const dispLeft = offsetX + selection.x * scale;
+      const dispTop  = offsetY + selection.y * scale;
+      const dispSize = selection.size * scale;
+
+      return x >= dispLeft && x <= dispLeft + dispSize && y >= dispTop && y <= dispTop + dispSize;
+    }
+
+    function isInsideHandleDisplay(event) {
+      if (!selection || selection.size <= 0) return false;
+
+      const { x, y } = getCanvasRelativePos(event);
+      const dispLeft = offsetX + selection.x * scale;
+      const dispTop  = offsetY + selection.y * scale;
+      const dispSize = selection.size * scale;
+
+      // 描画と同じ位置（枠から外側へ）
+      const cx = (dispLeft + dispSize) + handleOffset;
+      const cy = (dispTop) - handleOffset;
+
+      const dx = x - cx;
+      const dy = y - cy;
+      return (dx * dx + dy * dy) <= (handleHitRadius * handleHitRadius);
+    }
+
+    // ---------------- 画像読み込み ----------------
+
+    function loadImageFile(file) {
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const img = new Image();
+        img.onload = () => {
+          originalImage = img;
+          originalWidth = img.naturalWidth;
+          originalHeight = img.naturalHeight;
+
+          baseFileName = file.name ? file.name.replace(/\.[^/.]+$/, "") : "image";
+          fileNameLabel.textContent = file.name || "（ファイル名不明）";
+
+          selection = null;
+
+          // レイアウト確定後に描画（Android対策）
+          requestAnimationFrame(resizeCanvas);
+        };
+        img.src = e.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      loadImageFile(file);
+      e.target.value = "";
+    });
+
+    // D&D
+    canvas.addEventListener('dragover', (e) => e.preventDefault());
+    canvas.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const file = e.dataTransfer.files[0];
+      if (file) loadImageFile(file);
+    });
+
+    // ---------------- 選択範囲操作 ----------------
+
+    function onPointerDown(event) {
+      if (!originalImage) return;
+      event.preventDefault();
+
+      const origPos = toOriginalCoords(event);
+      if (!origPos) return;
+
+      // ハンドル優先 → 枠内 → 新規作成
+      if (isInsideHandleDisplay(event) || isInsideSelectionDisplay(event)) {
+        dragMode = "move";
+      } else {
+        dragMode = "draw";
+      }
+
+      if (dragMode === "draw") {
+        dragStartOriginal = origPos;
+        selection = { x: origPos.x, y: origPos.y, size: 0 };
+      } else {
+        dragStartOriginal = origPos;
+        dragStartSelection = { ...selection };
+      }
+    }
+
+    function onPointerMove(event) {
+      if (!originalImage || !dragMode) return;
+      event.preventDefault();
+
+      const origPos = toOriginalCoords(event);
+      if (!origPos) return;
+
+      const imgW = originalWidth;
+      const imgH = originalHeight;
+
+      if (dragMode === "draw") {
+        const start = dragStartOriginal;
+        let dx = origPos.x - start.x;
+        let dy = origPos.y - start.y;
+
+        let side = Math.max(Math.abs(dx), Math.abs(dy));
+        let x = start.x;
+        let y = start.y;
+
+        if (dx < 0) x -= side;
+        if (dy < 0) y -= side;
+
+        // 画像内に収まるようクリップ
+        if (x < 0) { side += x; x = 0; }
+        if (y < 0) { side += y; y = 0; }
+        if (x + side > imgW) { side = imgW - x; }
+        if (y + side > imgH) { side = imgH - y; }
+        if (side < 1) side = 0;
+
+        selection = { x, y, size: side };
+        draw();
+
+      } else {
+        const dx = origPos.x - dragStartOriginal.x;
+        const dy = origPos.y - dragStartOriginal.y;
+
+        const size = dragStartSelection.size;
+        let newX = dragStartSelection.x + dx;
+        let newY = dragStartSelection.y + dy;
+
+        newX = Math.min(Math.max(newX, 0), imgW - size);
+        newY = Math.min(Math.max(newY, 0), imgH - size);
+
+        selection = { x: newX, y: newY, size };
+        draw();
+      }
+    }
+
+    function onPointerUp() {
+      dragMode = null;
+      dragStartOriginal = null;
+      dragStartSelection = null;
+    }
+
+    // マウス
+    canvas.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('mousemove', onPointerMove);
+    window.addEventListener('mouseup', onPointerUp);
+
+    // タッチ
+    canvas.addEventListener('touchstart', onPointerDown, { passive: false });
+    window.addEventListener('touchmove', onPointerMove, { passive: false });
+    window.addEventListener('touchend', onPointerUp);
+    window.addEventListener('touchcancel', onPointerUp);
+
+    // ---------------- 元画像基準：中央に正方形 ----------------
+
+    centerBtn.addEventListener('click', () => {
+      if (!originalImage) { alert("まず画像を開いてください。"); return; }
+
+      const sizePx = parseInt(sizeInput.value, 10);
+      if (!Number.isInteger(sizePx) || sizePx <= 0) {
+        alert("保存サイズには1以上の整数を入力してください。");
+        return;
+      }
+
+      const imgW = originalWidth;
+      const imgH = originalHeight;
+      const side = Math.min(sizePx, imgW, imgH);
+
+      const cx = imgW / 2;
+      const cy = imgH / 2;
+      let left = Math.round(cx - side / 2);
+      let top  = Math.round(cy - side / 2);
+
+      left = Math.max(0, Math.min(left, imgW - side));
+      top  = Math.max(0, Math.min(top,  imgH - side));
+
+      selection = { x: left, y: top, size: side };
+      draw();
+    });
+
+    // ---------------- 保存処理（PNG & 000連番） ----------------
+
+    function saveCroppedImage() {
+      if (!originalImage) { alert("まず画像を開いてください。"); return; }
+      if (!selection || selection.size <= 0) { alert("トリミング範囲を指定してください。"); return; }
+
+      const sizePx = parseInt(sizeInput.value, 10);
+      if (!Number.isInteger(sizePx) || sizePx <= 0) {
+        alert("保存サイズには1以上の整数を入力してください。");
+        return;
+      }
+
+      const tmpCanvas = document.createElement('canvas');
+      tmpCanvas.width = sizePx;
+      tmpCanvas.height = sizePx;
+      const tctx = tmpCanvas.getContext('2d');
+
+      tctx.drawImage(
+        originalImage,
+        selection.x, selection.y, selection.size, selection.size,
+        0, 0, sizePx, sizePx
+      );
+
+      const key = `${baseFileName}_${sizePx}px`;
+      if (!(key in saveCounters)) saveCounters[key] = 0;
+      const counter = saveCounters[key]++;
+      const filename = `${baseFileName}_${sizePx}px_${String(counter).padStart(3, "0")}.png`;
+
+      tmpCanvas.toBlob((blob) => {
+        if (!blob) { alert("保存に失敗しました。"); return; }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 'image/png');
+    }
+
+    saveBtn.addEventListener('click', saveCroppedImage);
+
+    // 初期化
+    requestAnimationFrame(resizeCanvas);
+  </script>
+</body>
+</html>
